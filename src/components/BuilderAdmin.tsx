@@ -4,11 +4,12 @@ import { funnelLabels } from '../config/analytics';
 import type { AnalyticsSummary } from '../config/analytics';
 import { discoverySources } from '../config/attribution';
 import type { LeadAttribution, VisitTouch } from '../config/attribution';
+import { DELIVERY_TIME_PATTERN, MAX_WINDOW_WEEKS, shiftDeliveryDate, WINDOW_HORIZON_DAYS } from '../config/delivery-schedule';
 import { formatCutLength } from '../config/rack';
 import { depositModes, depositTriggers } from '../config/payments';
 import type { DepositPolicy, RecordedPayment } from '../config/payments';
 import type { AdminReview } from '../config/reviews';
-import { describeDeliveryPreference, describeRack, formatWindow, requestJson } from '../config/shop';
+import { describeDeliveryPreference, describeRack, formatDeliveryDate, formatWindow, requestJson } from '../config/shop';
 import type { AdminSettings, DeliveryWindow, SavedInquiry, SavedOffer, SavedOrder, SavedRack } from '../config/shop';
 import { OrderPayments, QuoteOfferEditor } from './AdminOrderWorkflow';
 import type { AdminUpdate } from './AdminOrderWorkflow';
@@ -248,24 +249,64 @@ function Settings({ data, update }: { data: AdminPanel; update: Update }) {
   </form>;
 }
 
+const hours = Array.from({ length: 24 }, (_, hour) => ({
+  value: `${String(hour).padStart(2, '0')}:00`,
+  label: `${hour % 12 || 12}:00 ${hour < 12 ? 'AM' : 'PM'}`,
+}));
+
+function WindowTimeField({ name, label }: { name: 'start' | 'end'; label: string }) {
+  const [choice, setChoice] = useState('');
+  const custom = choice === 'custom';
+  return <div>
+    <label className="delivery-field">{label}
+      <select name={custom ? undefined : name} required value={choice} onChange={(event) => setChoice(event.target.value)}>
+        <option value="" disabled>Select an hour</option>
+        {hours.map(({ value, label: hour }) => <option key={value} value={value}>{hour}</option>)}
+        <option value="custom">Enter a custom time</option>
+      </select>
+    </label>
+    {custom && <label className="delivery-field window-custom-time">Custom {name} time <small>(24-hour)</small>
+      <input name={name} type="text" placeholder="HH:MM" pattern={DELIVERY_TIME_PATTERN} maxLength={5} required />
+    </label>}
+  </div>;
+}
+
 function Windows({ data, update }: { data: AdminPanel; update: Update }) {
+  const [date, setDate] = useState('');
+  const [weeks, setWeeks] = useState(1);
+  const repeatDays = (weeks - 1) * 7;
+  const lastStartDate = shiftDeliveryDate(data.today, WINDOW_HORIZON_DAYS - repeatDays);
+
   async function add(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const form = event.currentTarget;
-    if (await update('/windows', Object.fromEntries(new FormData(form)), 'Delivery window added.')) form.reset();
+    const { start, end } = Object.fromEntries(new FormData(event.currentTarget));
+    const message = weeks === 1 ? 'Delivery window added.' : `${weeks} weekly delivery windows added.`;
+    if (await update('/windows', { date, start, end, weeks }, message)) setWeeks(1);
   }
   return <section className="admin-card">
     <h2>Delivery windows</h2>
     <p className="layout-help">{data.settings.timezone} · {data.settings.delivery.weeklyCapacity} confirmed orders per week</p>
     <p>Customers can share up to three preferred windows with an order request. Book a window after reviewing the order.</p>
     <form className="delivery-form" onSubmit={add}>
-      <div className="admin-fields">
-        <label className="delivery-field">Date<input name="date" type="date" min={data.today} required /></label>
-        <label className="delivery-field">Start<input name="start" type="time" required /></label>
-        <label className="delivery-field">End<input name="end" type="time" required /></label>
+      <div className="admin-fields delivery-window-fields">
+        <label className="delivery-field">Date
+          <input type="date" min={data.today} max={lastStartDate} required value={date} onChange={(event) => setDate(event.target.value)} />
+        </label>
+        <label className="delivery-field">Repeat
+          <select value={weeks} onChange={(event) => setWeeks(Number(event.target.value))}>
+            <option value={1}>Does not repeat</option>
+            {Array.from({ length: MAX_WINDOW_WEEKS - 1 }, (_, index) => index + 2).map((count) =>
+              <option key={count} value={count}>Weekly for {count} weeks</option>)}
+          </select>
+        </label>
+        <WindowTimeField name="start" label="Start time" />
+        <WindowTimeField name="end" label="End time" />
       </div>
-      <button className="delivery-action">Add delivery window</button>
+      {weeks > 1 && date.length === 10 && date >= data.today && date <= lastStartDate &&
+        <p className="layout-help" role="status">Same day and time each week through {formatDeliveryDate(shiftDeliveryDate(date, repeatDays))}.</p>}
+      <button className="delivery-action">{weeks === 1 ? 'Add delivery window' : `Add ${weeks} delivery windows`}</button>
     </form>
+    {!data.windows.length && <p className="layout-help">No delivery windows scheduled.</p>}
     <ul className="admin-windows">{data.windows.map((window) => <li key={window.id}>
       <span>{formatWindow(window)}</span>
       {window.orderId ? <strong>Booked</strong> : window.enabled

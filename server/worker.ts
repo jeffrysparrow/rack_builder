@@ -1,4 +1,5 @@
 import type { DeliveryWindow, Storefront } from '../src/config/shop';
+import { DELIVERY_TIME_PATTERN, MAX_WINDOW_WEEKS, shiftDeliveryDate, WINDOW_HORIZON_DAYS } from '../src/config/delivery-schedule';
 import { analyticsSummary, recordBrowserEvent } from './platform-analytics';
 import { inquiryColumns, inquiryData, orderColumns, orderData, shopClock, windowsQuery } from './platform-data';
 import type { Environment, InquiryRow, OrderRow, Shop } from './platform-data';
@@ -66,27 +67,40 @@ async function authorize(request: Request, env: Environment, shop: Shop, url: UR
   return email;
 }
 
-async function addWindow(env: Environment, shop: Shop, fields: Record<string, unknown>) {
+async function addWindows(env: Environment, shop: Shop, fields: Record<string, unknown>) {
   const date = requiredText(fields.date, 'the delivery date', 10);
   const start = requiredText(fields.start, 'the start time', 5);
   const end = requiredText(fields.end, 'the end time', 5);
-  const day = new Date(date + 'T00:00:00Z');
-  const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
-  const now = shopClock(shop.settings.timezone);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(day.getTime()) || date !== day.toISOString().slice(0, 10)
-    || date < now.date || (date === now.date && start <= now.time) || day.getTime() > Date.now() + 366 * 86400000
-    || !timePattern.test(start) || !timePattern.test(end) || start >= end) {
-    throw new HttpError(400, 'Choose a future date within the next year and an end time after the start.');
+  const weeks = fields.weeks === undefined ? 1 : fields.weeks;
+  if (typeof weeks !== 'number' || !Number.isInteger(weeks) || weeks < 1 || weeks > MAX_WINDOW_WEEKS) {
+    throw new HttpError(400, `Choose between 1 and ${MAX_WINDOW_WEEKS} weeks.`);
   }
-  day.setUTCDate(day.getUTCDate() - (day.getUTCDay() + 6) % 7);
-  const window = { id: crypto.randomUUID(), date, start, end };
-  const saved = await env.DB.prepare(`INSERT INTO delivery_windows (id, shop_id, date, start, end, week)
-    SELECT ?, ?, ?, ?, ?, ?
-    WHERE NOT EXISTS (SELECT 1 FROM delivery_windows w WHERE w.shop_id = ? AND w.date = ? AND w.start < ? AND w.end > ?
-      AND (w.enabled = 1 OR EXISTS (SELECT 1 FROM orders o WHERE o.confirmed_window = w.id)))`)
-    .bind(window.id, shop.id, date, start, end, day.toISOString().slice(0, 10), shop.id, date, end, start).run();
-  if (!saved.meta.changes) throw new HttpError(409, 'That time overlaps another delivery window.');
-  return window;
+  const day = new Date(date + 'T00:00:00Z');
+  const timePattern = new RegExp(`^${DELIVERY_TIME_PATTERN}$`);
+  const now = shopClock(shop.settings.timezone);
+  const lastDate = shiftDeliveryDate(now.date, WINDOW_HORIZON_DAYS - (weeks - 1) * 7);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(day.getTime()) || date !== day.toISOString().slice(0, 10)
+    || date < now.date || (date === now.date && start <= now.time) || date > lastDate
+    || !timePattern.test(start) || !timePattern.test(end) || start >= end) {
+    throw new HttpError(400, 'Choose future times within the next year, with each end time after its start.');
+  }
+  const monday = shiftDeliveryDate(date, -((day.getUTCDay() + 6) % 7));
+  const windows = Array.from({ length: weeks }, (_, index) => ({
+    id: crypto.randomUUID(), date: shiftDeliveryDate(date, index * 7), start, end,
+  }));
+  // Check the whole series in the same statement that inserts it.
+  const saved = await env.DB.prepare(`WITH requested(id, date, week) AS (VALUES ${windows.map(() => '(?, ?, ?)').join(', ')})
+    INSERT INTO delivery_windows (id, shop_id, date, start, end, week)
+    SELECT id, ?, date, ?, ?, week FROM requested
+    WHERE NOT EXISTS (
+      SELECT 1 FROM delivery_windows w JOIN requested r ON r.date = w.date
+      WHERE w.shop_id = ? AND w.start < ? AND w.end > ?
+        AND (w.enabled = 1 OR EXISTS (SELECT 1 FROM orders o WHERE o.confirmed_window = w.id))
+    )`).bind(...windows.flatMap((window, index) => [window.id, window.date, shiftDeliveryDate(monday, index * 7)]),
+      shop.id, start, end, shop.id, end, start).run();
+  if (!saved.meta.changes) throw new HttpError(409, weeks === 1 ? 'That time overlaps another delivery window.'
+    : 'At least one date overlaps an existing delivery window. Check the times and try again.');
+  return weeks === 1 ? windows[0] : { windows };
 }
 
 async function admin(request: Request, env: Environment, shop: Shop, url: URL) {
@@ -95,13 +109,14 @@ async function admin(request: Request, env: Environment, shop: Shop, url: URL) {
   const db = env.DB;
   const method = request.method;
   if (method === 'GET' && pathname === '/api/admin') {
-    const { date } = shopClock(shop.settings.timezone);
+    const { date, time } = shopClock(shop.settings.timezone);
     const [orders, inquiries, windows, offers, payments, availability, analytics, reviews] = await Promise.all([
       db.prepare(`SELECT ${orderColumns} FROM orders WHERE shop_id = ? ORDER BY created_at DESC, id LIMIT 100`).bind(shop.id).all<OrderRow>(),
       db.prepare(`SELECT ${inquiryColumns} FROM inquiries WHERE shop_id = ? ORDER BY created_at DESC, id LIMIT 100`).bind(shop.id).all<InquiryRow>(),
       db.prepare(`SELECT w.id, w.date, w.start, w.end, w.enabled, o.id AS orderId FROM delivery_windows w
-        LEFT JOIN orders o ON o.confirmed_window = w.id WHERE w.shop_id = ? AND w.date >= ? ORDER BY w.date, w.start LIMIT 200`)
-        .bind(shop.id, date).all<DeliveryWindow>(),
+        LEFT JOIN orders o ON o.confirmed_window = w.id
+        WHERE w.shop_id = ? AND (w.date > ? OR (w.date = ? AND w.end > ?)) ORDER BY w.date, w.start LIMIT 200`)
+        .bind(shop.id, date, date, time).all<DeliveryWindow>(),
       latestOffers(env, shop), orderPayments(env, shop), windowsQuery(env, shop), analyticsSummary(env, shop), adminReviews(env, shop),
     ]);
     return json({
@@ -125,7 +140,7 @@ async function admin(request: Request, env: Environment, shop: Shop, url: URL) {
   if (pathname === '/api/admin/reviews') return json(await addReview(env, shop, fields), 201);
   if (pathname === '/api/admin/reviews/source') return json(await setReviewSource(env, shop, fields));
   if (pathname === '/api/admin/reviews/visibility') return json(await setReviewVisibility(env, shop, fields));
-  if (pathname === '/api/admin/windows') return json(await addWindow(env, shop, fields), 201);
+  if (pathname === '/api/admin/windows') return json(await addWindows(env, shop, fields), 201);
   if (pathname === '/api/admin/windows/close') {
     const id = requiredText(fields.id, 'the window', 36);
     const result = await db.prepare(`UPDATE delivery_windows SET enabled = 0 WHERE shop_id = ? AND id = ?
@@ -230,6 +245,18 @@ async function api(request: Request, env: Environment, url: URL) {
 }
 
 export default {
+  async scheduled(_event: unknown, env: Environment) {
+    const { results: shops } = await env.DB.prepare('SELECT id, settings FROM shops').all<{ id: string; settings: string }>();
+    await Promise.all(shops.map(({ id, settings }) => {
+      const { date, time } = shopClock(readSettings(settings).timezone);
+      return env.DB.prepare(`DELETE FROM delivery_windows WHERE shop_id = ?
+        AND (date < ? OR (date = ? AND end <= ?))
+        AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.confirmed_window = delivery_windows.id)
+        AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.cancelled_window = delivery_windows.id)`)
+        .bind(id, date, date, time).run();
+    }));
+  },
+
   async fetch(request: Request, env: Environment) {
     const url = new URL(request.url);
     try {
